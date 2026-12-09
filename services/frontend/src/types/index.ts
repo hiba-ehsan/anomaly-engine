@@ -113,6 +113,42 @@ export interface BacktestResult {
   created_at: string;
 }
 
+export interface CAREventResult {
+  filing_date: string;
+  event_date: string;
+  alpha: number;
+  beta: number;
+  estimation_days: number;
+  car: Record<string, number | null>;
+  ar_mean: Record<string, number | null>;
+  notes: string[];
+}
+
+export interface CARSummaryWindow {
+  count: number;
+  mean_car: number | null;
+  median_car: number | null;
+  positive_share: number | null;
+}
+
+export interface CARResponse {
+  ticker: string;
+  benchmark?: string;
+  status: 'ok' | 'no_filing_dates' | 'no_price_data' | 'no_benchmark_data' | 'unavailable' | string;
+  message?: string;
+  price_history?: { start: string; end: string; trading_days: number };
+  results: CAREventResult[];
+  summary: Record<string, CARSummaryWindow>;
+  method?: {
+    name: string;
+    formula?: string;
+    estimation_window_trading_days?: number;
+    gap_trading_days?: number;
+    benchmark?: string;
+    note?: string;
+  };
+}
+
 export interface SearchResult {
   chunk_id: string;
   text: string;

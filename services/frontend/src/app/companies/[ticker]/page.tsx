@@ -1,6 +1,6 @@
 'use client';
 
-import { useCompany, useFilings, useAnomalies, useMarketPrices } from '@/lib/hooks';
+import { useCompany, useFilings, useAnomalies, useMarketPrices, useBacktest } from '@/lib/hooks';
 import { Sidebar } from '@/components/ui/Sidebar';
 import { KineticTickerRibbon } from '@/components/ui/KineticTickerRibbon';
 import { api } from '@/lib/api';
@@ -15,6 +15,18 @@ function formatDate(value?: string | null): string {
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString();
 }
 
+function formatPct(value?: number | null): string {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '—';
+  const n = Number(value) * 100;
+  const sign = n > 0 ? '+' : '';
+  return `${sign}${n.toFixed(2)}%`;
+}
+
+function formatShare(value?: number | null): string {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '—';
+  return `${(Number(value) * 100).toFixed(0)}%`;
+}
+
 export default function CompanyDetailPage() {
   const params = useParams();
   const ticker = (params.ticker as string).toUpperCase();
@@ -25,6 +37,7 @@ export default function CompanyDetailPage() {
     ticker ? { ticker, minScore: 0.3 } : null
   );
   const { data: pricesData } = useMarketPrices(ticker, 200);
+  const { data: backtestData, isLoading: backtestLoading } = useBacktest(ticker);
 
   const [action, setAction] = useState<'idle' | 'updating' | 'rebuilding'>('idle');
   const [actionMsg, setActionMsg] = useState<string | null>(null);
@@ -309,6 +322,91 @@ export default function CompanyDetailPage() {
               )}
             </Panel>
           </div>
+
+          <Panel title="Market reaction after filings (CAR)">
+            {backtestLoading ? (
+              <div className="flex justify-center py-10 text-xs font-mono text-ink-dim">
+                Loading price history...
+              </div>
+            ) : backtestData ? (
+              <div className="p-6 space-y-4">
+                <p className="text-xs text-ink-dim font-mono">
+                  {backtestData.method?.name || 'Market-model CAR (event study)'}
+                  {backtestData.benchmark ? ` vs ${backtestData.benchmark}` : ''}. This measures abnormal return around filing dates. It does not predict future prices.
+                </p>
+
+                {backtestData.price_history && (
+                  <p className="text-[11px] text-ink-dim font-mono">
+                    Price history: {backtestData.price_history.start} to {backtestData.price_history.end} ({backtestData.price_history.trading_days} trading days)
+                  </p>
+                )}
+
+                {backtestData.message && (
+                  <p className="text-xs text-ink-dim font-mono">{backtestData.message}</p>
+                )}
+
+                <div className="overflow-x-auto">
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Window</th>
+                        <th>Events</th>
+                        <th>Average CAR</th>
+                        <th>Median CAR</th>
+                        <th>Positive share</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {['30', '60', '90'].map((window) => {
+                        const row = backtestData.summary?.[window];
+                        return (
+                          <tr key={window} className="hover:bg-ground-tint transition-colors">
+                            <td className="font-mono text-sm text-white">+{window} trading days</td>
+                            <td className="font-mono text-xs text-ink-dim">{row?.count ?? 0}</td>
+                            <td className="font-mono text-sm text-value">{formatPct(row?.mean_car)}</td>
+                            <td className="font-mono text-sm text-ink">{formatPct(row?.median_car)}</td>
+                            <td className="font-mono text-xs text-ink-dim">{formatShare(row?.positive_share)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {Array.isArray(backtestData.results) && backtestData.results.length > 0 && (
+                  <div className="overflow-x-auto border-t border-line pt-4">
+                    <p className="text-[10px] font-mono text-ink-dim uppercase tracking-wider mb-2">Per filing</p>
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Filing date</th>
+                          <th>Event day</th>
+                          <th>+30d CAR</th>
+                          <th>+60d CAR</th>
+                          <th>+90d CAR</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {backtestData.results.map((row: any, idx: number) => (
+                          <tr key={`${row.filing_date}-${idx}`} className="hover:bg-ground-tint transition-colors">
+                            <td className="font-mono text-xs text-ink">{formatDate(row.filing_date)}</td>
+                            <td className="font-mono text-xs text-ink-dim">{formatDate(row.event_date)}</td>
+                            <td className="font-mono text-sm text-value">{formatPct(row.car?.['30'])}</td>
+                            <td className="font-mono text-sm text-value">{formatPct(row.car?.['60'])}</td>
+                            <td className="font-mono text-sm text-value">{formatPct(row.car?.['90'])}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-ink-dim text-center py-10 font-mono text-xs">
+                No market reaction data yet.
+              </p>
+            )}
+          </Panel>
         </main>
       </div>
     </div>

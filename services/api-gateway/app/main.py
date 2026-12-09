@@ -349,42 +349,54 @@ async def get_backtest(ticker: str):
     if not company:
         raise HTTPException(status_code=404, detail=f"Company {ticker} not found")
 
-    anomalies = await supabase.get_anomalies_for_company(company["id"])
-    results = [
-        {
-            "signal_id": anomaly.get("id"),
-            "signal_type": anomaly.get("signal_type"),
-            "score": anomaly.get("score"),
-            "filing_date": anomaly.get("detected_at"),
-            "car_30d": None,
-            "car_60d": None,
-            "car_90d": None,
+    filings = await supabase.get_filings_by_company(company["id"], limit=50)
+    filing_dates = sorted({f.get("filing_date") for f in filings if f.get("filing_date")})
+    try:
+        result = await backtester.run_backtest(
+            ticker=ticker.upper(),
+            filing_dates=filing_dates,
+            benchmark="SPY",
+            windows=[30, 60, 90],
+            years=10,
+        )
+        return result
+    except Exception as exc:
+        # Backtester may be offline; return an honest empty result instead of fake CAR numbers.
+        return {
+            "ticker": ticker.upper(),
+            "status": "unavailable",
+            "message": f"Backtester service unavailable: {exc}",
+            "filing_dates": filing_dates,
+            "results": [],
+            "summary": {"30": {"count": 0, "mean_car": None, "median_car": None, "positive_share": None},
+                        "60": {"count": 0, "mean_car": None, "median_car": None, "positive_share": None},
+                        "90": {"count": 0, "mean_car": None, "median_car": None, "positive_share": None}},
+            "method": {
+                "name": "market-model CAR (event study)",
+                "formula": "AR_t = R_stock,t - (alpha + beta * R_market,t); CAR = sum(AR_t) over event window",
+                "note": "This measures abnormal return around filing dates. It does not predict future prices.",
+            },
         }
-        for anomaly in anomalies
-    ]
-    return {
-        "ticker": ticker,
-        "results": results,
-        "summary": {
-            "signals": len(results),
-            "mean_score": round(sum(item["score"] or 0 for item in results) / len(results), 4)
-            if results
-            else 0,
-            "note": "CAR requires price history; run the market ingestion or add data/curated/latest/prices.json.",
-        },
-    }
 
 
 @app.post("/api/v1/backtest/run/{ticker}")
 async def run_backtest(ticker: str):
+    company = await supabase.get_company_by_ticker(ticker)
+    if not company:
+        raise HTTPException(status_code=404, detail=f"Company {ticker} not found")
+    filings = await supabase.get_filings_by_company(company["id"], limit=50)
+    filing_dates = sorted({f.get("filing_date") for f in filings if f.get("filing_date")})
     try:
-        result = await backtester.run_backtest(ticker=ticker)
+        result = await backtester.run_backtest(
+            ticker=ticker.upper(),
+            filing_dates=filing_dates,
+            benchmark="SPY",
+            windows=[30, 60, 90],
+            years=10,
+        )
     except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Backtester service unavailable: {exc}",
-        ) from exc
-    return {"ticker": ticker, "job": result}
+        raise HTTPException(status_code=503, detail=f"Backtester service unavailable: {exc}") from exc
+    return result
 
 
 

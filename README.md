@@ -1,24 +1,12 @@
 # Anomaly Engine
 
-> **Mid-term demo (45%):** PySpark RDD pipeline → curated artifacts → FastAPI
-> gateway → Next.js dashboard. See
-> [docs/PYSPARK_RDD_PIPELINE.md](docs/PYSPARK_RDD_PIPELINE.md) for the pipeline,
-> [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) to run it, and
-> [docs/PYSPARK_API_REFERENCE.md](docs/PYSPARK_API_REFERENCE.md) for the Spark API list.
+Anomaly Engine reads SEC EDGAR filings (10-K and 10-Q) for public companies, breaks the text into sections, and flags places where the wording changed more than usual. It is a filing-change detector, not a stock-price predictor.
 
-A **MERN-integrated financial anomaly detection engine** that ingests real SEC
-EDGAR filings (10-K/10-Q) for AAPL and large-cap US issuers, computes
-statistical anomaly scores over the filing text, and surfaces results through a modern
-Next.js/React dashboard — with MongoDB as the raw-document store, Redis for
-queueing/caching, and a Python/FastAPI compute core behind an API gateway.
-
-> Native Windows development (blueprint/container stacks included via
-> Docker Compose + GitHub Actions CI for production-shaped deploys).
+The dashboard shows those flags next to the filing and price context. The numbers shown in the UI come from real pipeline output or live local services; when a value is missing, the UI shows `—` instead of guessing.
 
 ## What it looks like
 
-Screenshots of the running app. The numbers come from the committed pipeline
-run `20261102T012655Z`, not from mock data.
+Screenshots from a real local run (pipeline run `20261102T012655Z`).
 
 | Dashboard | Companies |
 |---|---|
@@ -30,178 +18,162 @@ run `20261102T012655Z`, not from mock data.
 
 ![Pipeline run summary](docs/screenshots/pipeline.png)
 
-## Brand / Positioning (one-liner)
+## What it does
 
-> **"Anomaly Engine — turn SEC filings into tradable anomaly signals."**
+- Downloads SEC filings for selected tickers (AAPL, AMZN, GOOGL, MSFT, NVDA in the current snapshot).
+- Runs a 12-stage PySpark pipeline over the filing text (section split, sentence/chunk build, term counts, TF-style weighting, similarity/divergence checks, change flags).
+- Serves the results through a FastAPI gateway.
+- Shows companies, filings, change flags, and a pipeline summary in a Next.js dashboard.
+- Computes a market reaction after filings (CAR event study) from 10 years of price history. This measures abnormal return around filing dates; it does **not** predict future prices.
 
-## Stack (MERN + core)
+## Current status
 
-| Layer | Tech | Role |
-|-------|------|------|
-| **M** | MongoDB 7.x (native service on :27017) | Raw filing docs, chunks, analysis manifest |
-| **E** | Express / Node 24 | Mongo-backed secondary API (Express microservice) |
-| **R** | React 18 + Next.js 16 (App Router) | Dashboard on :3000 |
-| **N** | Node.js 24 runtime + NestJS-ready core | Service orchestration + backtester |
-| Core | Python 3.11 / FastAPI / PyTorch | SEC EDGAR ingest, FinBERT NLP, anomaly + backtest |
+| Area | Status | Notes |
+|---|---|---|
+| SEC ingestion | Working | `services/ingestion-us` downloads filings into `data/raw/filings/`. |
+| PySpark pipeline | Working | 12 stages, local artifacts in `data/curated/latest/`. |
+| Dashboard | Working | Companies, filing detail, anomalies, pipeline view. |
+| API gateway | Working | Local-first; serves curated artifacts and proxies services. |
+| Market prices/news | Working | `ingestion-market` uses yfinance/Finnhub. |
+| CAR event study | Working (new) | `services/backtester` computes market-model CAR around filing dates using 10 years of price history and SPY as benchmark. |
+| XGBoost / price prediction | Not built | Intentionally not presented as a price predictor. See “Market reaction” below. |
+| Mongo API | Present | Secondary service; not required for the main demo. |
 
-Add-ons: Supabase/Postgres (primary persisted store), Redis Cloud (queue +
-cache), pymongo/motor (async Mongo driver), SEM title/hero animations, real
-SEC AAPL 10-Ks end-to-end.
+## How to run (Windows, local)
 
-## Architecture
+### 1. Prerequisites
 
-```
-                        ┌──────────────────────────────┐
-   SEC EDGAR ──► ingestion-us (:8001) ──► Supabase (filings)
-   Market    ──► ingestion-market (:8002)─► Supabase        │
-                        └──────────────┬───────────────┘   │
-                                       │                    │
-                        ┌──────────────▼───────────────┐    v
-                        │        api-gateway (:8000)   │──► MongoDB  ├── (raw filings/chunks)
-                        └──────────────┬───────────────┘    anomaly_engine
-                                       │
-                        ┌──────────────▼───────────────┐
-                        │   nlp-engine (:8003) FinBERT │──► anomalies
-                        │   backtester (:8004)          │
-                        └──────────────┬───────────────┘
-                                       │
-                              ┌────────▼────────┐
-                              │ Next.js (:3000) │  MERN dashboard
-                              └─────────────────┘
-```
+- Python 3.11+
+- Node.js 20+
+- Java 17+ (for PySpark)
+- MongoDB running locally if you use `mongo-api` (optional for the main demo)
 
-## Quick Start (Native Windows)
+### 2. Environment
 
 ```powershell
-# 1. Env (copy once)
-Copy-Item .env.example .env   # fill Supabase/Redis/Finnhub/SEC keys + MONGODB_URI
-
-# 2. Database + cache
-#    - MongoDB:  ensure `mongod` service runs on 127.0.0.1:27017
-#    - Redis:    Supabase-free REDIS_URL works for cache/queue
-#    - Supabase: project tables (filings, companies, anomalies, ...)
-
-# 3. Start all 8 processes detached, then wait for gateway health
-.\start-dev.ps1 -IncludeFrontend
-
-# 4. Check health + docs
-Invoke-RestMethod http://127.0.0.1:8000/health     # gateway
-#  http://127.0.0.1:8000/docs                       # Swagger
-#  http://localhost:3000                             # dashboard
-
-# 5. Seed MongoDB with the real AAPL 10-Ks (idempotent)
-python scripts\seed_mongodb.py
-
-# 6. Propagate filing → anomaly for AAPL (sync → analyze)
-Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/ingest/AAPL
-Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/anomalies/analyze/AAPL
-$anomalies = Invoke-RestMethod http://127.0.0.1:8000/api/v1/anomalies?ticker=AAPL
+Copy-Item .env.example .env
 ```
 
-## Shared SEC Company Ingestion
+Fill in the values you have. The app runs without every key: missing Supabase/Redis/Finnhub values disable those optional integrations, not the local demo.
 
-The local dashboard starts with a shared catalog of AAPL, MSFT, AMZN, NVDA, and
-GOOGL. The catalog is shared across browser profiles; profiles are local UI
-preferences, not separate server accounts. Fetching a company downloads SEC
-filings into `data\raw\filings\<TICKER>` and records a durable job status. The
-five catalog entries are available immediately; fetch filings for each ticker
-before running the RDD pipeline to generate their analysis.
-
-Start the services with `.\start-dev.ps1 -IncludeFrontend`, then fetch filings
-through the dashboard or the gateway API:
+### 3. Start the stack
 
 ```powershell
-$job = Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8000/api/v1/companies/AMZN/ingest `
+powershell -ExecutionPolicy Bypass -File .\start-dev.ps1 -IncludeFrontend
+```
+
+This starts the local services, waits for gateway health, and opens the frontend.
+
+| Port | Service |
+|---|---:|
+| 3000 | Frontend (Next.js) |
+| 8000 | API gateway |
+| 8001 | Ingestion / PySpark service |
+| 8002 | Market ingestion |
+| 8003 | NLP engine |
+| 8004 | Backtester (CAR) |
+| 8081 | Mongo API |
+| 27017 | MongoDB |
+
+Useful URLs:
+
+- Dashboard: http://localhost:3000
+- Gateway health: http://localhost:8000/health
+- Gateway docs: http://localhost:8000/docs
+
+### 4. Common checks
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+Invoke-RestMethod http://127.0.0.1:8004/health
+```
+
+If the frontend shows `—` everywhere, the gateway is not up yet or the pipeline artifacts are missing.
+
+## Pipeline
+
+The PySpark job reads raw filing JSON from `data/raw/filings/` and writes curated JSON/Parquet to `data/curated/latest/`.
+
+Run it from the dashboard “Run the analysis” action, or by API:
+
+```powershell
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/pipeline/run `
   -ContentType application/json `
-  -Body (@{ filing_types = @("10-K", "10-Q"); max_filings = 5 } | ConvertTo-Json)
-
-do {
-  Start-Sleep -Seconds 2
-  $status = Invoke-RestMethod `
-    -Uri "http://127.0.0.1:8000/api/v1/companies/ingest/status/$($job.job_id)"
-} while ($status.status -in @("queued", "running"))
-
-$status
+  -Body '{"wait":false}'
 ```
 
-The same five-company snapshot can be populated from the command line:
+The run takes several minutes. Previous results stay visible until the new run finishes.
+
+Latest committed run (`20261102T012655Z`): 5 companies, 11 filings used, 102 sections, 7,015 sentences, 3,759 chunks, 30 change flags, 580.73 s.
+
+## Market reaction (CAR) — what it means
+
+The backtester answers a narrow, testable question:
+
+> After a filing date, did the stock move abnormally compared with the market?
+
+It does **not** predict a future price.
+
+Method (market model event study):
+
+1. Download ~10 years of daily prices for the stock and a benchmark (`SPY` by default).
+2. Compute daily returns: `r_t = (P_t - P_{t-1}) / P_{t-1}`.
+3. Estimate a normal relationship in an estimation window before the filing: `r_stock = alpha + beta * r_market + e`.
+4. Compute abnormal return on event days: `AR_t = r_stock,t - (alpha + beta * r_market,t)`.
+5. Sum abnormal returns over a window: `CAR = Σ AR_t` for windows like +30, +60, +90 trading days.
+
+Example:
 
 ```powershell
-services\ingestion-us\venv\Scripts\python.exe scripts\fetch_sec_filings.py
+$body = @{ ticker='AAPL'; filing_dates=@('2024-11-01','2025-10-31'); windows=@(30,60,90); years=10 } | ConvertTo-Json
+Invoke-RestMethod -Method Post http://127.0.0.1:8004/backtest/run -ContentType application/json -Body $body
 ```
 
-SEC ingestion and the PySpark RDD pipeline are separate operations. Run
-`POST /api/v1/pipeline/run` only after raw filings have been fetched; it
-processes the local snapshot and does not download filings itself.
+Or through the gateway (it fills filing dates from stored filings):
 
-## Scripts (root-level, MERN baseline)
-
-| Command | What it does |
-|---------|--------------|
-| `npm run dev` | Start Next.js frontend dev server (:3000) |
-| `npm run build` | Production-build the frontend |
-| `npm run seed` | Seed MongoDB with real AAPL 10-Ks (script above) |
-| `npm run lint` | ESLint across JS/TS + Python (ruff) |
-| `npm run format` | Prettier + black/isort |
-| `npm test` | Python pytest suite + (optional) JS unit tests |
-| `.\start-dev.ps1` | Launch all services detached (WMI, native) |
-
-## Environment Variables
-
-See `.env.example` for the full annotated set (Supabase, Redis, Finnhub,
-FinBERT, SEC EDGAR, **MONGODB_URI**, NEXT_PUBLIC_API_URL). Never commit `.env`.
-
-## Testing
-
-- Python: `python -m pytest services/*/tests -q`
-- Lint:  `ruff check services` + `eslint .`
-- Frontend typecheck: `cd services/frontend && npx tsc --noEmit`
-
-## CI / Build
-
-- GitHub Actions: `.github/workflows/ci.yml` (lint, typecheck, pytest, build)
-- Containers: `docker-compose.yml` + `docker-compose.dev.yml` build the seven
-  app services (gateway, four Python services, Celery worker, frontend).
-  MongoDB and Redis run outside Compose.
-
-## Git Flow
-
-```
-main        ── production-ready, tagged (vX.Y.Z)
-develop     ── integration branch
-feature/*   ── additive work (e.g. feature/mongo-document-store)
-fix/*       ── hotfixes
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/backtest/AAPL
 ```
 
-- Conventional commits (`feat(ingestion): persist raw filings to MongoDB`).
-- PRs required into `main`; CI must pass before merge.
-- Secrets only in env files / injected at deploy (never in git).
+### Why not LSTM/ARIMA price prediction here
 
-## Repo Layout
+- **ARIMA** is a reasonable baseline for time series, but daily stock prices behave close to a random walk; it usually learns “tomorrow ≈ today”. Useful as a baseline, not as a product claim.
+- **LSTM** can model sequences, but it is easy to leak future data, overfit, and get a number that looks precise without being reliable. It also needs careful walk-forward validation.
+- **This project’s defensible claim** is filing-change detection plus measured market reaction (CAR). If a classifier is added later, it should predict direction/abnormal-return labels from filing features and be compared against a naive baseline.
 
-```
+## Adding more SEC companies
+
+The system is designed to add companies on demand:
+
+- Company identity comes from SEC ticker/CIK mappings (`https://www.sec.gov/files/company_tickers.json`).
+- Filings are downloaded from SEC EDGAR submissions/data endpoints with a declared `User-Agent`.
+- Raw files are cached under `data/raw/filings/{TICKER}/` so downloads are resumable.
+- The Spark pipeline processes the local snapshot.
+
+There is no safe “no limits” mode. SEC access must stay rate-limited (about 10 requests/second) and polite. The right scaling model is: index all companies, ingest on demand or in queued batches, store raw filings by ticker, then process with Spark.
+
+## Repo layout
+
+```text
 services/
-  api-gateway/      # FastAPI gateway (:8000)
-  ingestion-us/     # SEC EDGAR 10-K/10-Q ingest (:8001)
-  ingestion-market/ # market data ingest (:8002)
-  nlp-engine/       # FinBERT model service (:8003)
-  backtester/       # strategy backtests (:8004)
-  frontend/         # Next.js 16 / React 18 dashboard (:3000)
-  mongo-api/        # Express microservice (MongoDB secondary API)   [MERN]
-packages/           # shared Python libs
-scripts/            # seed_mongodb.py, run-*.cmd launchers
-infra/              # docker, gh actions, db configs
-docs/               # architecture + MERN_STACK write-up
+  api-gateway/      FastAPI gateway (:8000)
+  ingestion-us/     SEC EDGAR ingest + PySpark pipeline (:8001)
+  ingestion-market/ market prices/news (:8002)
+  nlp-engine/       FinBERT service (:8003)
+  backtester/       CAR event-study service (:8004)
+  frontend/         Next.js dashboard (:3000)
+  mongo-api/        Express/Mongo secondary API (:8081)
+packages/           shared Python code
+scripts/            helper scripts
+data/               raw filings and curated pipeline output
+docs/screenshots/   README images
 ```
 
-## Docs
+## Notes
 
-- `docs/PYSPARK_RDD_PIPELINE.md` — the 12-stage RDD pipeline
-- `docs/PYSPARK_API_REFERENCE.md` — Spark API reference with real run numbers
-- `docs/DEPLOYMENT.md` — local and container deployment
-- `docs/INGESTION_MAP.md` — where each data file comes from
-- `docs/FRONTEND_SPEC.md` — screens and routes
+- `.env` and `scripts/run-*.cmd` are local-only and gitignored.
+- Supabase is an optional mirror; local curated artifacts are the default data source.
+- The local demo login is not real authentication.
 
 ## License
 
