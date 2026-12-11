@@ -338,6 +338,7 @@ export default function CompanyDetailPage() {
                 {backtestData.price_history && (
                   <p className="text-[11px] text-ink-dim font-mono">
                     Price history: {backtestData.price_history.start} to {backtestData.price_history.end} ({backtestData.price_history.trading_days} trading days)
+                    {backtestData.price_history.source ? ` · source: ${backtestData.price_history.source}` : ''}
                   </p>
                 )}
 
@@ -381,6 +382,7 @@ export default function CompanyDetailPage() {
                         <tr>
                           <th>Filing date</th>
                           <th>Event day</th>
+                          <th>Change score</th>
                           <th>+30d CAR</th>
                           <th>+60d CAR</th>
                           <th>+90d CAR</th>
@@ -391,6 +393,7 @@ export default function CompanyDetailPage() {
                           <tr key={`${row.filing_date}-${idx}`} className="hover:bg-ground-tint transition-colors">
                             <td className="font-mono text-xs text-ink">{formatDate(row.filing_date)}</td>
                             <td className="font-mono text-xs text-ink-dim">{formatDate(row.event_date)}</td>
+                            <td className="font-mono text-xs text-value">{row.max_anomaly_score == null ? '—' : Number(row.max_anomaly_score).toFixed(2)}</td>
                             <td className="font-mono text-sm text-value">{formatPct(row.car?.['30'])}</td>
                             <td className="font-mono text-sm text-value">{formatPct(row.car?.['60'])}</td>
                             <td className="font-mono text-sm text-value">{formatPct(row.car?.['90'])}</td>
@@ -398,6 +401,25 @@ export default function CompanyDetailPage() {
                         ))}
                       </tbody>
                     </table>
+                  </div>
+                )}
+
+                {backtestData.evaluation && (backtestData.evaluation.flagged_count > 0 || backtestData.evaluation.other_count > 0) && (
+                  <div className="border-t border-line pt-4">
+                    <p className="text-[10px] font-mono text-ink-dim uppercase tracking-wider mb-2">Observed comparison (not a prediction)</p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
+                      <div className="p-3 bg-ground border border-line">
+                        <p className="text-ink-dim">High change score filings (score &gt;= 0.5)</p>
+                        <p className="text-value text-sm mt-1">Mean |30d CAR|: {formatPct(backtestData.evaluation.mean_abs_car_30d_flagged)}</p>
+                        <p className="text-ink-dim mt-1">Count: {backtestData.evaluation.flagged_count}</p>
+                      </div>
+                      <div className="p-3 bg-ground border border-line">
+                        <p className="text-ink-dim">Lower/no change score filings</p>
+                        <p className="text-value text-sm mt-1">Mean |30d CAR|: {formatPct(backtestData.evaluation.mean_abs_car_30d_other)}</p>
+                        <p className="text-ink-dim mt-1">Count: {backtestData.evaluation.other_count}</p>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-ink-dim font-mono mt-2">{backtestData.evaluation.note}</p>
                   </div>
                 )}
               </div>

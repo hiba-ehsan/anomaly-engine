@@ -1,6 +1,10 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
-from datetime import datetime, timedelta
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
 
 import pandas as pd
 import yfinance as yf
@@ -20,11 +24,77 @@ class BacktestRequest(BaseModel):
     estimation_days: int = Field(default=120, ge=30, le=500)
     gap_days: int = Field(default=20, ge=0, le=60)
     years: int = Field(default=10, ge=2, le=20)
+    refresh_prices: bool = False
 
 
 @app.get("/health")
 async def health():
     return {"status": "healthy", "service": "backtester"}
+
+
+def _data_dir() -> Path:
+    # local: services/backtester/app/main.py -> parents[3] is repo root
+    # container: /app/app/main.py -> parents[1] is /app
+    here = Path(__file__).resolve()
+    parents = here.parents
+    default = parents[3] / "data" if len(parents) > 3 else parents[1] / "data"
+    return Path(os.getenv("ANOMALY_DATA_DIR", default))
+
+
+def _price_cache_path(ticker: str) -> Path:
+    safe = "".join(ch for ch in ticker.upper() if ch.isalnum() or ch in ".-") or "UNKNOWN"
+    return _data_dir() / "cache" / "prices" / f"{safe}.json"
+
+
+def _load_cached_prices(ticker: str) -> pd.DataFrame:
+    path = _price_cache_path(ticker)
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return pd.DataFrame()
+    rows = payload.get("prices") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list) or not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    if "date" not in df.columns:
+        return pd.DataFrame()
+    close_col = "adjusted_close" if "adjusted_close" in df.columns else "close"
+    if close_col not in df.columns:
+        return pd.DataFrame()
+    out = pd.DataFrame(
+        {
+            "date": pd.to_datetime(df["date"], errors="coerce").dt.date.astype(str),
+            "adjusted_close": pd.to_numeric(df[close_col], errors="coerce"),
+        }
+    )
+    out = out.dropna().drop_duplicates("date")
+    out = out[out["date"] != "NaT"].set_index("date").sort_index()
+    return out
+
+
+def _save_cached_prices(ticker: str, prices: pd.DataFrame, source: str) -> None:
+    path = _price_cache_path(ticker)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"date": idx, "adjusted_close": float(val), "close": float(val)}
+            for idx, val in prices["adjusted_close"].items()
+        ]
+        payload = {
+            "ticker": ticker.upper(),
+            "source": source,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "count": len(rows),
+            "prices": rows,
+        }
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        # Cache failure must not break the computation.
+        return
 
 
 def _download_prices(ticker: str, years: int) -> pd.DataFrame:
@@ -47,11 +117,31 @@ def _download_prices(ticker: str, years: int) -> pd.DataFrame:
     date_col = "Date" if "Date" in df.columns else "index"
     out = pd.DataFrame(
         {
-            "date": pd.to_datetime(df[date_col]).dt.date.astype(str),
+            "date": pd.to_datetime(df[date_col], errors="coerce").dt.date.astype(str),
             "adjusted_close": pd.to_numeric(df.get("Adj Close", df.get("Close")), errors="coerce"),
         }
     )
     return out.dropna().drop_duplicates("date").set_index("date").sort_index()
+
+
+def _get_prices(ticker: str, years: int, refresh: bool) -> tuple[pd.DataFrame, str]:
+    """Local cache first, then yfinance. Saves downloaded prices locally."""
+    min_days = 252 * min(years, 2)  # require at least ~2y for meaningful windows
+    if not refresh:
+        cached = _load_cached_prices(ticker)
+        if not cached.empty and len(cached) >= min_days:
+            return cached, "local-cache"
+
+    downloaded = _download_prices(ticker, years)
+    if not downloaded.empty:
+        _save_cached_prices(ticker, downloaded, source="yfinance")
+        return downloaded, "yfinance"
+
+    # Offline fallback: use stale/short cache if that's all we have.
+    cached = _load_cached_prices(ticker)
+    if not cached.empty:
+        return cached, "local-cache-stale"
+    return pd.DataFrame(), "unavailable"
 
 
 def _empty_result(ticker: str, benchmark: str, windows: list[int], status: str, message: str) -> dict:
@@ -78,8 +168,8 @@ async def run_backtest(req: BacktestRequest):
         benchmark = req.benchmark.upper().strip() or "SPY"
         windows = [int(w) for w in req.windows] or [30, 60, 90]
 
-        stock = _download_prices(ticker, req.years)
-        bench = _download_prices(benchmark, req.years)
+        stock, stock_source = _get_prices(ticker, req.years, req.refresh_prices)
+        bench, bench_source = _get_prices(benchmark, req.years, req.refresh_prices)
         if stock.empty:
             return _empty_result(ticker, benchmark, windows, "no_price_data", f"No price history found for {ticker}.")
         if bench.empty:
@@ -120,6 +210,8 @@ async def run_backtest(req: BacktestRequest):
                 "start": str(stock.index.min()),
                 "end": str(stock.index.max()),
                 "trading_days": int(len(stock)),
+                "source": stock_source,
+                "benchmark_source": bench_source,
             },
             "results": results,
             "summary": summarize_events(events, windows),

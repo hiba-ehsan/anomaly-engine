@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -370,3 +370,30 @@ async def list_companies():
         raise HTTPException(
             status_code=500, detail=f"Could not read company catalog: {exc}"
         ) from exc
+
+
+@app.get("/companies/search")
+async def search_companies(q: str = Query("", min_length=0, max_length=80), limit: int = Query(10, ge=1, le=25)):
+    """Search the full SEC EDGAR company index by ticker or name."""
+    query = (q or "").strip()
+    if len(query) < 1:
+        return {"results": [], "total": 0, "query": query}
+    try:
+        results = await edgar.search_companies(query, limit=limit)
+        return {"results": results, "total": len(results), "query": query}
+    except Exception as exc:
+        logger.exception("SEC company search failed for query=%r", query)
+        raise HTTPException(status_code=503, detail=f"Could not search SEC company index: {exc}") from exc
+
+
+@app.get("/companies/resolve/{ticker}")
+async def resolve_company(ticker: str):
+    """Resolve a ticker against the full SEC EDGAR company index."""
+    try:
+        company = await edgar.resolve_company(ticker)
+    except Exception as exc:
+        logger.exception("SEC company resolve failed for ticker=%r", ticker)
+        raise HTTPException(status_code=503, detail=f"Could not resolve SEC ticker: {exc}") from exc
+    if company is None:
+        raise HTTPException(status_code=404, detail=f"Ticker {ticker.upper()} was not found in the SEC company index")
+    return company.model_dump(mode="json")

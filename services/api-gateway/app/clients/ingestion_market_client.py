@@ -1,4 +1,4 @@
-import os
+﻿import os
 from typing import Optional, Dict, Any, List
 from .base_client import BaseServiceClient
 
@@ -23,6 +23,9 @@ class IngestionMarketClient(BaseServiceClient):
         """Fetch recent news for a company."""
         payload = {"ticker": ticker, "days_back": days_back}
         return await self.post("/ingest/news", json=payload)
+
+    async def get_prices(self, ticker: str, limit: int = 500) -> Dict[str, Any]:
+        return await self.get(f"/prices/{ticker}", params={"limit": limit})
 
     async def get_quote(self, ticker: str) -> Dict[str, Any]:
         """Get real-time quote."""

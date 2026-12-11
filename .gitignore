@@ -57,6 +57,7 @@ replay_pid*
 data/curated/runs/
 data/ingestion/
 data/raw/filings/
+data/cache/
 .vercel/
 
 # --- Generated launchers (start-dev.ps1 writes real .env values into them) ---

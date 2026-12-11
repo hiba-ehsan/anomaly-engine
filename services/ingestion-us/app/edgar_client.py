@@ -1,7 +1,10 @@
 import os
 import asyncio
+import json
 import httpx
 import logging
+import time
+from pathlib import Path
 from typing import Optional
 
 from .models import CompanyInfo, FilingInfo
@@ -21,6 +24,7 @@ class EdgarClient:
     MAX_ATTEMPTS = 3
     RETRY_BASE_SECONDS = 0.5
     MAX_RETRY_SECONDS = 4.0
+    TICKER_CACHE_TTL_SECONDS = 24 * 60 * 60
 
     def __init__(self):
         self.ticker_map: dict[str, dict] = {}
@@ -113,26 +117,88 @@ class EdgarClient:
             raise EdgarClientError("SEC returned an unexpected JSON response")
         return data
 
-    async def load_ticker_map(self):
-        if self.ticker_map:
+    def _ticker_cache_path(self) -> Path:
+        # Cache next to the data dir so it is resumable/offline-friendly.
+        base = Path(os.getenv("ANOMALY_DATA_DIR", Path(__file__).resolve().parents[3] / "data"))
+        return base / "cache" / "sec_company_tickers.json"
+
+    def _load_ticker_cache(self) -> dict[str, dict] | None:
+        path = self._ticker_cache_path()
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        fetched_at = payload.get("fetched_at")
+        entries = payload.get("entries")
+        if not isinstance(entries, dict) or not entries:
+            return None
+        # Use cache if fresh; stale cache is still usable offline.
+        age = time.time() - float(fetched_at or 0)
+        if age > self.TICKER_CACHE_TTL_SECONDS:
+            # mark stale but return it; caller may refresh
+            return {"__stale__": True, **entries}  # type: ignore[return-value]
+        return entries
+
+    def _save_ticker_cache(self, entries: dict[str, dict]) -> None:
+        path = self._ticker_cache_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(
+                json.dumps({"fetched_at": time.time(), "entries": entries}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except Exception as exc:
+            logger.warning("Could not cache SEC ticker index: %s", exc)
+
+    async def load_ticker_map(self, *, force_refresh: bool = False):
+        if self.ticker_map and not force_refresh:
             return
+
+        if not force_refresh:
+            cached = self._load_ticker_cache()
+            if cached:
+                stale = bool(cached.pop("__stale__", False))
+                if cached:
+                    self.ticker_map = cached
+                    if not stale:
+                        return
+                    # stale: try to refresh, but keep stale data if refresh fails
+                    try:
+                        await self._refresh_ticker_map()
+                    except Exception as exc:
+                        logger.warning("Using stale SEC ticker cache (refresh failed): %s", exc)
+                    return
+
+        await self._refresh_ticker_map()
+
+    async def _refresh_ticker_map(self) -> None:
         data = await self._get(self.TICKERS_URL)
         if not data:
             raise EdgarClientError("SEC returned an empty company ticker list")
+        entries: dict[str, dict] = {}
         for entry in data.values():
             if not isinstance(entry, dict):
                 raise EdgarClientError("SEC returned malformed company ticker data")
-            ticker = str(entry.get("ticker", "")).upper()
+            ticker = str(entry.get("ticker", "")).upper().strip()
             cik = entry.get("cik_str")
             name = entry.get("title")
             if not ticker or cik is None or not name:
-                raise EdgarClientError("SEC returned incomplete company ticker data")
-            self.ticker_map[ticker] = {
+                continue  # skip malformed rows, don't fail whole index
+            entries[ticker] = {
                 "cik": str(cik).zfill(10),
-                "name": str(name),
+                "name": str(name).strip(),
+                "ticker": ticker,
             }
-        if not self.ticker_map:
+        if not entries:
             raise EdgarClientError("SEC returned an empty company ticker list")
+        self.ticker_map = entries
+        self._save_ticker_cache(entries)
 
     async def resolve_company(self, ticker: str) -> Optional[CompanyInfo]:
         await self.load_ticker_map()
@@ -145,6 +211,35 @@ class EdgarClient:
             name=info["name"],
             jurisdiction="US",
         )
+
+    async def search_companies(self, query: str, limit: int = 10) -> list[dict]:
+        """Search the full SEC company ticker index by ticker or name."""
+        await self.load_ticker_map()
+        q = (query or "").strip().upper()
+        if not q:
+            return []
+
+        scored: list[tuple[int, dict]] = []
+        for item in self.ticker_map.values():
+            ticker = str(item.get("ticker", "")).upper()
+            name = str(item.get("name", ""))
+            name_upper = name.upper()
+            score = 0
+            if ticker == q:
+                score = 100
+            elif ticker.startswith(q):
+                score = 80
+            elif q in ticker:
+                score = 60
+            elif name_upper.startswith(q):
+                score = 50
+            elif q in name_upper:
+                score = 30
+            if score:
+                scored.append((score, {"ticker": ticker, "cik": item.get("cik"), "name": name, "jurisdiction": "US"}))
+
+        scored.sort(key=lambda row: (-row[0], len(row[1]["ticker"]), row[1]["ticker"]))
+        return [row[1] for row in scored[: max(1, min(limit, 25))]]
 
     async def get_filings(
         self, cik: str, filing_types: list[str], max_filings: int = 10

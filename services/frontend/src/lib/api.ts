@@ -53,6 +53,14 @@ export const api = {
         `/companies?limit=${limit}&offset=${offset}`
       ),
     get: (ticker: string) => fetchJson<Company>(`/companies/${ticker}`),
+    search: (query: string, limit = 10) =>
+      fetchJson<{ results: Array<{ ticker: string; name: string; cik?: string; jurisdiction?: string }>; total: number; query: string }>(
+        `/companies/search?q=${encodeURIComponent(query)}&limit=${limit}`
+      ),
+    resolve: (ticker: string) =>
+      fetchJson<{ ticker: string; name: string; cik?: string; jurisdiction?: string }>(
+        `/companies/resolve/${encodeURIComponent(ticker)}`
+      ),
     ingest: (ticker: string, data: { filing_types?: string[]; max_filings?: number; start_date?: string; end_date?: string }) =>
       fetchJson<IngestJob>(`/companies/${encodeURIComponent(ticker)}/ingest`, {
         method: 'POST',

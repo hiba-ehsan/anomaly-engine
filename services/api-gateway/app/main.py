@@ -105,6 +105,35 @@ async def list_companies(limit: int = Query(100, le=500), offset: int = Query(0,
     return {"companies": companies, "total": len(companies)}
 
 
+@app.get("/api/v1/companies/search")
+async def search_companies(q: str = Query("", min_length=0, max_length=80), limit: int = Query(10, ge=1, le=25)):
+    """Search the full SEC EDGAR company index (ticker or name)."""
+    query = (q or "").strip()
+    if len(query) < 1:
+        return {"results": [], "total": 0, "query": query}
+    try:
+        return await asyncio.wait_for(ingestion_us.search_companies(query=query, limit=limit), timeout=20.0)
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code if 400 <= exc.response.status_code < 500 else 503
+        raise HTTPException(status_code=status_code, detail=f"SEC company search failed: {exc.response.text}") from exc
+    except Exception as exc:
+        logger.exception("SEC company search failed for query=%r", query)
+        raise HTTPException(status_code=503, detail=f"SEC company search unavailable: {exc}") from exc
+
+
+@app.get("/api/v1/companies/resolve/{ticker}")
+async def resolve_company(ticker: str):
+    """Resolve a ticker using the full SEC EDGAR company index."""
+    try:
+        return await asyncio.wait_for(ingestion_us.resolve_company(ticker), timeout=20.0)
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code if 400 <= exc.response.status_code < 500 else 503
+        raise HTTPException(status_code=status_code, detail=f"SEC ticker resolve failed: {exc.response.text}") from exc
+    except Exception as exc:
+        logger.exception("SEC ticker resolve failed for ticker=%r", ticker)
+        raise HTTPException(status_code=503, detail=f"SEC ticker resolve unavailable: {exc}") from exc
+
+
 @app.get("/api/v1/companies/{ticker}")
 async def get_company(ticker: str):
     company = await supabase.get_company_by_ticker(ticker)
@@ -343,6 +372,55 @@ async def search_similar(
     return {"results": results, "total": len(results)}
 
 
+def _attach_anomaly_context(result: dict, anomalies: list[dict]) -> dict:
+    """Attach real anomaly scores to CAR results and compute a plain comparison.
+
+    This is NOT price prediction; it only compares observed filing-change scores
+    with observed post-filing abnormal returns (CAR).
+    """
+    by_date: dict[str, float] = {}
+    for a in anomalies or []:
+        d = a.get("filing_date") or a.get("detected_at")
+        score = a.get("score")
+        if not d or score is None:
+            continue
+        try:
+            s = float(score)
+        except Exception:
+            continue
+        by_date[d] = max(by_date.get(d, 0.0), s)
+
+    rows = result.get("results") or []
+    for row in rows:
+        d = row.get("filing_date")
+        row["max_anomaly_score"] = by_date.get(d)
+
+    # Simple, honest comparison: do flagged filings show different |CAR| than others?
+    flagged = []
+    unflagged = []
+    for row in rows:
+        car30 = (row.get("car") or {}).get("30")
+        if car30 is None:
+            continue
+        score = row.get("max_anomaly_score")
+        if score is None:
+            continue
+        if float(score) >= 0.5:
+            flagged.append(abs(float(car30)))
+        else:
+            unflagged.append(abs(float(car30)))
+
+    result["evaluation"] = {
+        "name": "Observed change-score vs market reaction (not a prediction)",
+        "note": "Compares absolute 30-day CAR for filing dates with a high change score (>=0.5) vs lower-scored filing dates. This is descriptive, not predictive.",
+        "flagged_count": len(flagged),
+        "other_count": len(unflagged),
+        "mean_abs_car_30d_flagged": round(sum(flagged) / len(flagged), 6) if flagged else None,
+        "mean_abs_car_30d_other": round(sum(unflagged) / len(unflagged), 6) if unflagged else None,
+    }
+    return result
+
+
 @app.get("/api/v1/backtest/{ticker}")
 async def get_backtest(ticker: str):
     company = await supabase.get_company_by_ticker(ticker)
@@ -350,6 +428,7 @@ async def get_backtest(ticker: str):
         raise HTTPException(status_code=404, detail=f"Company {ticker} not found")
 
     filings = await supabase.get_filings_by_company(company["id"], limit=50)
+    anomalies = await supabase.get_anomalies_for_company(company["id"], limit=200)
     filing_dates = sorted({f.get("filing_date") for f in filings if f.get("filing_date")})
     try:
         result = await backtester.run_backtest(
@@ -359,7 +438,7 @@ async def get_backtest(ticker: str):
             windows=[30, 60, 90],
             years=10,
         )
-        return result
+        return _attach_anomaly_context(result, anomalies)
     except Exception as exc:
         # Backtester may be offline; return an honest empty result instead of fake CAR numbers.
         return {
@@ -385,6 +464,7 @@ async def run_backtest(ticker: str):
     if not company:
         raise HTTPException(status_code=404, detail=f"Company {ticker} not found")
     filings = await supabase.get_filings_by_company(company["id"], limit=50)
+    anomalies = await supabase.get_anomalies_for_company(company["id"], limit=200)
     filing_dates = sorted({f.get("filing_date") for f in filings if f.get("filing_date")})
     try:
         result = await backtester.run_backtest(
@@ -396,7 +476,7 @@ async def run_backtest(ticker: str):
         )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Backtester service unavailable: {exc}") from exc
-    return result
+    return _attach_anomaly_context(result, anomalies)
 
 
 

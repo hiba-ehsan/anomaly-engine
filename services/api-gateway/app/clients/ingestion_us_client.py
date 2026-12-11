@@ -28,6 +28,14 @@ class IngestionUSClient(BaseServiceClient):
         result = await self.get("/ingest/companies")
         return result.get("companies", [])
 
+    async def search_companies(self, query: str, limit: int = 10) -> Dict[str, Any]:
+        """Search the SEC company index by ticker or name."""
+        return await self.get("/companies/search", params={"q": query, "limit": limit})
+
+    async def resolve_company(self, ticker: str) -> Dict[str, Any]:
+        """Resolve a ticker against the SEC company index."""
+        return await self.get(f"/companies/resolve/{ticker}")
+
     # ------------------------------------------------------------- Spark RDD job
     async def start_spark_run(self, tickers: List[str] | None = None, wait: bool = False) -> Dict[str, Any]:
         """Start the PySpark RDD pipeline over the local raw snapshot."""

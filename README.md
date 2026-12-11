@@ -24,6 +24,7 @@ Screenshots from a real local run (pipeline run `20261102T012655Z`).
 - Runs a 12-stage PySpark pipeline over the filing text (section split, sentence/chunk build, term counts, TF-style weighting, similarity/divergence checks, change flags).
 - Serves the results through a FastAPI gateway.
 - Shows companies, filings, change flags, and a pipeline summary in a Next.js dashboard.
+- Looks up any public company from the full SEC EDGAR company index (`company_tickers.json`), then downloads its filings on demand (rate-limited and resumable).
 - Computes a market reaction after filings (CAR event study) from 10 years of price history. This measures abnormal return around filing dates; it does **not** predict future prices.
 
 ## Current status
@@ -35,7 +36,9 @@ Screenshots from a real local run (pipeline run `20261102T012655Z`).
 | Dashboard | Working | Companies, filing detail, anomalies, pipeline view. |
 | API gateway | Working | Local-first; serves curated artifacts and proxies services. |
 | Market prices/news | Working | `ingestion-market` uses yfinance/Finnhub. |
-| CAR event study | Working (new) | `services/backtester` computes market-model CAR around filing dates using 10 years of price history and SPY as benchmark. |
+| SEC company index | Working | Full SEC ticker/CIK index is cached locally; add-company flow can search any SEC company by name or ticker. |
+| CAR event study | Working | `services/backtester` computes market-model CAR around filing dates using 10 years of price history and SPY as benchmark. Price history is cached locally per ticker (`data/cache/prices/`) and reused before downloading again. |
+| Evaluation summary | Working (descriptive) | The API compares mean absolute 30-day CAR for high change-score filing dates vs lower-scored dates. This is an observed comparison, not a prediction model. |
 | XGBoost / price prediction | Not built | Intentionally not presented as a price predictor. See “Market reaction” below. |
 | Mongo API | Present | Secondary service; not required for the main demo. |
 
@@ -116,11 +119,13 @@ It does **not** predict a future price.
 
 Method (market model event study):
 
-1. Download ~10 years of daily prices for the stock and a benchmark (`SPY` by default).
+1. Load ~10 years of daily prices for the stock and a benchmark (`SPY` by default) from local cache (`data/cache/prices/`) when available; otherwise download from yfinance and save the cache.
 2. Compute daily returns: `r_t = (P_t - P_{t-1}) / P_{t-1}`.
 3. Estimate a normal relationship in an estimation window before the filing: `r_stock = alpha + beta * r_market + e`.
 4. Compute abnormal return on event days: `AR_t = r_stock,t - (alpha + beta * r_market,t)`.
 5. Sum abnormal returns over a window: `CAR = Σ AR_t` for windows like +30, +60, +90 trading days.
+
+The API also returns a plain descriptive comparison: mean absolute 30-day CAR for high change-score filing dates vs lower-scored dates. This is not a prediction model.
 
 Example:
 
@@ -143,14 +148,15 @@ Invoke-RestMethod http://127.0.0.1:8000/api/v1/backtest/AAPL
 
 ## Adding more SEC companies
 
-The system is designed to add companies on demand:
+The system supports adding any SEC-listed company:
 
-- Company identity comes from SEC ticker/CIK mappings (`https://www.sec.gov/files/company_tickers.json`).
+- Company identity comes from the full SEC ticker/CIK index (`https://www.sec.gov/files/company_tickers.json`), cached locally in `data/cache/sec_company_tickers.json`.
+- The UI and API expose company search (`GET /api/v1/companies/search?q=...`) so you can find a company by name or ticker before ingesting.
 - Filings are downloaded from SEC EDGAR submissions/data endpoints with a declared `User-Agent`.
 - Raw files are cached under `data/raw/filings/{TICKER}/` so downloads are resumable.
 - The Spark pipeline processes the local snapshot.
 
-There is no safe “no limits” mode. SEC access must stay rate-limited (about 10 requests/second) and polite. The right scaling model is: index all companies, ingest on demand or in queued batches, store raw filings by ticker, then process with Spark.
+There is no safe "no limits" bulk-download mode. SEC access must stay rate-limited (about 10 requests/second) and polite. The scaling model is: index all companies, ingest on demand or in queued batches, store raw filings by ticker, then process with Spark.
 
 ## Repo layout
 

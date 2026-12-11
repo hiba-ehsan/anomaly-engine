@@ -122,6 +122,7 @@ export interface CAREventResult {
   car: Record<string, number | null>;
   ar_mean: Record<string, number | null>;
   notes: string[];
+  max_anomaly_score?: number | null;
 }
 
 export interface CARSummaryWindow {
@@ -136,7 +137,7 @@ export interface CARResponse {
   benchmark?: string;
   status: 'ok' | 'no_filing_dates' | 'no_price_data' | 'no_benchmark_data' | 'unavailable' | string;
   message?: string;
-  price_history?: { start: string; end: string; trading_days: number };
+  price_history?: { start: string; end: string; trading_days: number; source?: string; benchmark_source?: string };
   results: CAREventResult[];
   summary: Record<string, CARSummaryWindow>;
   method?: {
@@ -146,6 +147,14 @@ export interface CARResponse {
     gap_trading_days?: number;
     benchmark?: string;
     note?: string;
+  };
+  evaluation?: {
+    name: string;
+    note?: string;
+    flagged_count: number;
+    other_count: number;
+    mean_abs_car_30d_flagged: number | null;
+    mean_abs_car_30d_other: number | null;
   };
 }
 
